@@ -1,0 +1,11 @@
+[project]
+name = "payments"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["fastapi", "uvicorn", "pymssql", "redis", "scalar-fastapi", "sqlalchemy"]
+
+[dependency-groups]
+dev = ["httpx", "pytest", "testcontainers[mssql,redis]"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

@@ -1,0 +1,469 @@
+openapi: 3.1.0
+info:
+  title: Event Ticketing Platform - Payments API
+  version: 1.0.0
+  description: >-
+    Contract of the Payments service (payments-api). Payments is a Generic
+    context and is upstream of Orders on the Context Map. This API is its Open
+    Host Service and Published Language. Orders is its only consumer. This file
+    is the source of truth for the API. The gateway model behind the
+    Anti-Corruption Layer is not part of it. Resource design, idempotency and
+    the error catalog are described in
+    docs/architecture/rest-and-error-catalog.md.
+servers:
+  - url: http://localhost:8081
+    description: Local environment
+  - url: http://payments-api:8080
+    description: Docker Compose internal network, used by ticketing-api
+tags:
+  - name: Payments
+    description: Charge, look up and refund payments
+
+paths:
+  /api/v1/payments:
+    post:
+      tags: [Payments]
+      operationId: chargePayment
+      summary: Charge a payment for an order
+      description: >-
+        Payments saves the payment as Pending before it calls the gateway.
+        A repeated key never causes a second charge. A repeat for a final payment
+        returns the stored response. A repeat while a call for this key is still
+        running is rejected with 409. A repeat for a Pending payment with no
+        running call calls the gateway again with the same key. A repeat with a
+        different request body is rejected with 422, without a gateway call.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChargePaymentRequest'
+            examples:
+              charge:
+                summary: Charge 249.00 PLN
+                value:
+                  orderId: 0197a1c4-5b2e-7c31-9d4a-2f6b8e1c0a11
+                  amount: '249.00'
+                  currency: PLN
+                  paymentMethodToken: tok_success
+      responses:
+        '200':
+          description: >-
+            The payment has a final result. A decline is a result, not an HTTP
+            error. A repeat can also return a payment that ended as Failed.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Payment'
+                  - type: object
+                    properties:
+                      status:
+                        enum: [Succeeded, Declined, Failed]
+              examples:
+                succeeded:
+                  value:
+                    paymentId: 0197a1c4-6a10-7f02-8b77-5d90c3a4e522
+                    orderId: 0197a1c4-5b2e-7c31-9d4a-2f6b8e1c0a11
+                    amount: '249.00'
+                    currency: PLN
+                    status: Succeeded
+                    failureReason: null
+                    createdAtUtc: '2026-11-28T15:00:00Z'
+                declined:
+                  value:
+                    paymentId: 0197a1c4-6a10-7f02-8b77-5d90c3a4e522
+                    orderId: 0197a1c4-5b2e-7c31-9d4a-2f6b8e1c0a11
+                    amount: '249.00'
+                    currency: PLN
+                    status: Declined
+                    failureReason: card_declined
+                    createdAtUtc: '2026-11-28T15:00:00Z'
+        '400':
+          description: >-
+            validation.contract_violation: the body or the Idempotency-Key header does not
+            match this contract.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              examples:
+                invalidAmount:
+                  value:
+                    type: https://ticketing.local/errors/validation.contract_violation
+                    title: Request does not match the contract
+                    status: 400
+                    detail: amount must have exactly two decimal places
+                    instance: /api/v1/payments
+                    errorCode: validation.contract_violation
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '404':
+          description: Reserved. Version 1.0.0 does not return it for this operation.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '409':
+          description: >-
+            idempotency.request_in_progress: a call for this key is still
+            running. Repeat with the same key after Retry-After.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '422':
+          description: >-
+            idempotency.payload_mismatch: the key was used with a different
+            request body. payments.unsupported_currency: the currency code has a
+            valid form, but it is not a supported currency with two decimal
+            places.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '500':
+          description: >-
+            payments.gateway_outcome_unknown: the gateway gave no definite
+            result, so the payment stays Pending. The card may have been charged.
+            Repeat only with the same key, or look the payment up.
+            server.internal_error: any other unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              examples:
+                unknownOutcome:
+                  value:
+                    type: https://ticketing.local/errors/payments.gateway_outcome_unknown
+                    title: Payment outcome unknown
+                    status: 500
+                    detail: The gateway gave no definite result. The payment stays Pending.
+                    instance: /api/v1/payments
+                    errorCode: payments.gateway_outcome_unknown
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '503':
+          description: >-
+            Reserved for payments.service_unavailable: Payments cannot serve requests for
+            a short time. Version 1.0.0 does not return it. An unknown gateway
+            result is 500, not 503.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+    get:
+      tags: [Payments]
+      operationId: findPaymentByIdempotencyKey
+      summary: Find a payment by its idempotency key
+      description: Orders uses this to resolve a payment attempt with an unknown outcome.
+      parameters:
+        - $ref: '#/components/parameters/Traceparent'
+        - name: idempotencyKey
+          in: query
+          required: true
+          description: The Idempotency-Key sent with the charge request
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The payment saved for this key, in its current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              examples:
+                pending:
+                  value:
+                    paymentId: 0197a1c4-6a10-7f02-8b77-5d90c3a4e522
+                    orderId: 0197a1c4-5b2e-7c31-9d4a-2f6b8e1c0a11
+                    amount: '249.00'
+                    currency: PLN
+                    status: Pending
+                    failureReason: null
+                    createdAtUtc: '2026-11-28T15:00:00Z'
+        '400':
+          description: 'validation.contract_violation: idempotencyKey is missing or is not a UUID.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '404':
+          description: 'payments.payment_not_found: no payment is saved for this key.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '409':
+          description: Reserved. Version 1.0.0 does not return it for this operation.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '422':
+          description: Reserved. Version 1.0.0 does not return it for this operation.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '500':
+          description: 'server.internal_error: an unexpected failure.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '503':
+          description: Reserved for payments.service_unavailable. Version 1.0.0 does not return it.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+
+  /api/v1/payments/{paymentId}:
+    get:
+      tags: [Payments]
+      operationId: getPayment
+      summary: Get a payment by its identifier
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+        - $ref: '#/components/parameters/Traceparent'
+      responses:
+        '200':
+          description: The payment in its current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              examples:
+                succeeded:
+                  value:
+                    paymentId: 0197a1c4-6a10-7f02-8b77-5d90c3a4e522
+                    orderId: 0197a1c4-5b2e-7c31-9d4a-2f6b8e1c0a11
+                    amount: '249.00'
+                    currency: PLN
+                    status: Succeeded
+                    failureReason: null
+                    createdAtUtc: '2026-11-28T15:00:00Z'
+        '400':
+          description: 'validation.contract_violation: paymentId is not a UUID.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '404':
+          description: 'payments.payment_not_found: no payment has this identifier.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '409':
+          description: Reserved. Version 1.0.0 does not return it for this operation.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '422':
+          description: Reserved. Version 1.0.0 does not return it for this operation.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '500':
+          description: 'server.internal_error: an unexpected failure.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '503':
+          description: Reserved for payments.service_unavailable. Version 1.0.0 does not return it.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+
+  /api/v1/payments/{paymentId}/refunds:
+    post:
+      tags: [Payments]
+      operationId: refundPayment
+      summary: Refund a succeeded payment in full
+      description: >-
+        A payment can have one refund, always for its full amount, so there is no
+        request body. Only a Succeeded payment can be refunded. A repeat with the
+        same key returns the same refund. The payment stays Succeeded.
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/Traceparent'
+      responses:
+        '200':
+          description: The refund, either new or returned again for the same key
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Refund'
+              examples:
+                refunded:
+                  value:
+                    refundId: 0197a1c9-2c44-7a68-a1f3-77b0d5e94c33
+                    paymentId: 0197a1c4-6a10-7f02-8b77-5d90c3a4e522
+                    amount: '249.00'
+                    currency: PLN
+                    status: Succeeded
+        '400':
+          description: >-
+            validation.contract_violation: paymentId or the Idempotency-Key header is not
+            valid, or the request has a body.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '404':
+          description: 'payments.payment_not_found: no payment has this identifier.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '409':
+          description: >-
+            payments.invalid_state: the payment is not Succeeded.
+            payments.already_refunded: it was refunded with another key.
+            idempotency.request_in_progress: a call for this key is still
+            running. Repeat with the same key after Retry-After.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+              examples:
+                alreadyRefunded:
+                  value:
+                    type: https://ticketing.local/errors/payments.already_refunded
+                    title: Payment already refunded
+                    status: 409
+                    detail: The payment was refunded with another key.
+                    instance: /api/v1/payments/0197a1c4-6a10-7f02-8b77-5d90c3a4e522/refunds
+                    errorCode: payments.already_refunded
+                    traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '422':
+          description: >-
+            idempotency.payload_mismatch: the key was used for the refund of
+            another payment.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '500':
+          description: 'server.internal_error: an unexpected failure.'
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+        '503':
+          description: Reserved for payments.service_unavailable. Version 1.0.0 does not return it.
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/ProblemDetails'}}}
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Key of one business operation, created by Orders and reused on every
+        retry. For a charge it is the payment attempt ID (Lab 2 PaymentKey).
+        Charges and refunds have separate sets of keys.
+      schema:
+        type: string
+        format: uuid
+    Traceparent:
+      name: traceparent
+      in: header
+      required: false
+      description: W3C Trace Context. Its trace ID is returned as traceId in errors.
+      schema:
+        type: string
+    PaymentId:
+      name: paymentId
+      in: path
+      required: true
+      description: Identifier that Payments gave the payment (Lab 2 PaymentId)
+      schema:
+        type: string
+        format: uuid
+
+  headers:
+    IdempotentReplayed:
+      description: Present with value true when a saved response is returned again.
+      schema:
+        type: string
+        enum: ['true']
+    RetryAfter:
+      description: >-
+        Seconds to wait before repeating the request. Sent with
+        idempotency.request_in_progress.
+      schema:
+        type: integer
+        minimum: 1
+
+  schemas:
+    Amount:
+      type: string
+      description: >-
+        Money amount (Lab 2 Money): a non-negative decimal with at most 10 digits
+        before the point and exactly 2 after it. It is a string so that it never
+        passes through a floating-point number.
+      pattern: '^(0|[1-9][0-9]{0,9})\.[0-9]{2}$'
+      maxLength: 13
+      examples: ['249.00']
+    Currency:
+      type: string
+      description: Three-letter currency code (Lab 2 Money)
+      pattern: '^[A-Z]{3}$'
+      minLength: 3
+      maxLength: 3
+      examples: [PLN]
+    ChargePaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [orderId, amount, currency, paymentMethodToken]
+      properties:
+        orderId:
+          type: string
+          format: uuid
+          description: Identifier of the order being paid (Lab 2 OrderId)
+        amount:
+          $ref: '#/components/schemas/Amount'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        paymentMethodToken:
+          type: string
+          description: Test token that selects the simulator behaviour. Never card data.
+          enum: [tok_success, tok_declined, tok_error, tok_timeout, tok_flaky]
+    Payment:
+      type: object
+      required: [paymentId, orderId, amount, currency, status, failureReason, createdAtUtc]
+      properties:
+        paymentId:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Amount'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          type: string
+          enum: [Pending, Succeeded, Declined, Failed]
+        failureReason:
+          type: [string, 'null']
+          description: Why the payment is Declined or Failed. Null while Pending or Succeeded.
+        createdAtUtc:
+          type: string
+          format: date-time
+    Refund:
+      type: object
+      required: [refundId, paymentId, amount, currency, status]
+      properties:
+        refundId:
+          type: string
+          format: uuid
+        paymentId:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Amount'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          type: string
+          enum: [Succeeded]
+    ProblemDetails:
+      type: object
+      description: RFC 9457 problem details with a stable errorCode
+      required: [type, title, status, detail, instance, errorCode, traceId]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          description: https://ticketing.local/errors/{errorCode}
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        errorCode:
+          type: string
+          description: Stable code for the client to act on, such as payments.payment_not_found
+          pattern: '^[a-z]+(_[a-z]+)*\.[a-z]+(_[a-z]+)*$'
+        traceId:
+          type: string
+          description: Trace ID of the W3C traceparent
+          pattern: '^[0-9a-f]{32}$'
+        errors:
+          type: object
+          description: Only for validation.contract_violation. Messages grouped by field.
+          additionalProperties:
+            type: array
+            items:
+              type: string

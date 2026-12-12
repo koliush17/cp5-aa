@@ -1,0 +1,104 @@
+services:
+  eshop-mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    container_name: eshop-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD}"
+    ports:
+      - "1433:1433"
+    volumes:
+      - eshop_mssql_data:/var/opt/mssql
+    networks:
+      - eshop-internal-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -C -Q \"SELECT 1\" || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -Q \"SELECT 1\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  eshop-redis:
+    image: redis:7-alpine
+    container_name: eshop-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - eshop_redis_data:/data
+    networks:
+      - eshop-internal-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  eshop-kafka:
+    image: apache/kafka:3.9.0
+    container_name: eshop-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@eshop-kafka:29093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://eshop-kafka:29092,PLAINTEXT_HOST://localhost:9092,CONTROLLER://eshop-kafka:29093"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    volumes:
+      - eshop_kafka_data:/var/lib/kafka/data
+    networks:
+      - eshop-internal-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  eshop-kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: eshop-kafka-ui
+    depends_on:
+      eshop-kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "eshop-local-kraft"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "eshop-kafka:29092"
+    ports:
+      - "8085:8080"
+    networks:
+      - eshop-internal-net
+
+  eshop-payments-api:
+    build: .
+    container_name: eshop-payments-api
+    depends_on:
+      eshop-mssql:
+        condition: service_healthy
+      eshop-redis:
+        condition: service_healthy
+      eshop-kafka:
+        condition: service_healthy
+    environment:
+      PAYMENTS_DB_URL: "mssql+pymssql://sa:${MSSQL_SA_PASSWORD}@eshop-mssql:1433/EShopPaymentsDb"
+      REDIS_URL: "redis://eshop-redis:6379/0"
+      KAFKA_BOOTSTRAP_SERVERS: "eshop-kafka:29092"
+    ports:
+      - "5120:8080"
+    networks:
+      - eshop-internal-net
+
+volumes:
+  eshop_mssql_data:
+  eshop_redis_data:
+  eshop_kafka_data:
+
+networks:
+  eshop-internal-net:
+    driver: bridge
